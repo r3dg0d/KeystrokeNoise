@@ -29,7 +29,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             volume: 0.55,
             normal_volume: 1.0,
             space_volume: 1.0,
@@ -65,14 +65,10 @@ impl Config {
     }
 
     pub fn load() -> Result<Self> {
-        let path = Self::config_path();
-        if !path.exists() {
-            let cfg = Self::default();
-            cfg.save()?;
-            return Ok(cfg);
-        }
-        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        let cfg: Self = toml::from_str(&text).context("parse config.toml")?;
+        let Some(text) = crate::profile::read_profile(&Self::config_path(), true)? else {
+            return Ok(Self::default());
+        };
+        let cfg: Self = toml::from_str(&text).map_err(crate::profile::parse_error)?;
         Ok(cfg.sanitized())
     }
 
@@ -90,14 +86,84 @@ impl Config {
         self
     }
 
+    /// Effective playback gain after per-category scaling and clipping.
+    pub fn playback_gain(&self, category: Category) -> f32 {
+        let scale = match category {
+            Category::Normal => self.normal_volume,
+            Category::Space => self.space_volume,
+            Category::Enter => self.enter_volume,
+            Category::Modifier => self.modifier_volume,
+            Category::MouseLeft | Category::MouseMiddle | Category::MouseRight => self.mouse_volume,
+        };
+        (self.volume * scale).clamp(0.0, 1.0)
+    }
+
     pub fn save(&self) -> Result<()> {
-        let dir = Self::config_dir();
-        fs::create_dir_all(&dir)?;
         fs::create_dir_all(Self::assets_dir())?;
-        let path = Self::config_path();
-        let text = toml::to_string_pretty(self)?;
-        fs::write(&path, text)?;
-        Ok(())
+        Self::write_atomic(
+            &Self::config_path(),
+            toml::to_string_pretty(self)?.as_bytes(),
+        )
+    }
+
+    pub fn sound_reload_path() -> PathBuf {
+        Self::config_dir().join("sound-reload.request")
+    }
+
+    /// A separate atomically replaced marker, not a rewrite of saved settings
+    /// or a process signal. The directory watcher receives the new inode.
+    pub fn request_sound_reload() -> Result<()> {
+        Self::write_atomic(&Self::sound_reload_path(), b"reload\n")
+    }
+
+    /// Publish an owner-writable copy without changing any existing entry,
+    /// including a dangling symlink or a file created by a concurrent init.
+    pub fn seed_sound(path: &Path, bytes: &[u8]) -> Result<()> {
+        Self::write_file(path, bytes, false)
+    }
+
+    fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+        Self::write_file(path, bytes, true)
+    }
+
+    fn write_file(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+        let dir = path.parent().context("resolve configuration directory")?;
+        fs::create_dir_all(dir)?;
+        let sequence = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let pending = dir.join(format!(".config.{}.{sequence}.tmp", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&pending)?;
+        let result = (|| {
+            if !replace {
+                // Mode on the staged copy, not on the package source or an
+                // existing destination. Also works with a restrictive umask.
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(bytes)?;
+            if replace {
+                fs::rename(&pending, path)?;
+            } else {
+                match fs::hard_link(&pending, path) {
+                    Ok(()) => (),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => (),
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
+        })();
+        if !replace || result.is_err() {
+            // A successful rename already moved the staged path.
+            let _ = fs::remove_file(pending);
+        }
+        result.with_context(|| format!("write {}", path.display()))
     }
 
     pub fn sound_path(&self, name: &str) -> PathBuf {
@@ -189,7 +255,7 @@ mod tests {
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.volume, cfg.volume);
         assert_eq!(back.normal_sound, cfg.normal_sound);
-        assert!(back.enabled && back.mouse_enabled);
+        assert!(!back.enabled && back.mouse_enabled);
     }
 
     #[test]

@@ -23,6 +23,8 @@
           postInstall = ''
             install -Dm644 packaging/keystroke-noise.service \
               $out/lib/systemd/user/keystroke-noise.service
+            install -d $out/share/keystroke-noise/widgets
+            cp -r widgets/keystroke-noise $out/share/keystroke-noise/widgets/
             mkdir -p $out/share/keystroke-noise/sounds
             cp -r assets/*.wav $out/share/keystroke-noise/sounds/ 2>/dev/null || true
             # Prefer flat category WAVs; also keep buckle/mouse trees if present
